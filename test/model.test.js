@@ -207,6 +207,20 @@ test("精确归属：最长 worktree 前缀、目录边界、机器隔离、子 
   assert.equal(tree.projects[1].counts.blocked, 1);
 });
 
+test("Claude Code 在未上报状态时仍出现在工作树中，退出到 shell 后消失", () => {
+  const p = project("/repo"), snap = empty();
+  const cache = { [p.id]: { worktrees: [{ path: p.root, name: "main" }] } };
+  const shell = { key: "shell", name: "zsh", agent: false };
+  snap.terminals = [{ address: "t1", cwd: p.root, state: "live", status: null, program: shell }];
+  const pane = { terminal: "t1", cwd: p.root, program: { key: "claude", name: "Claude Code", agent: false } };
+  snap.panes = [pane];
+  const tree = buildTree([p], cache, snap);
+  assert.deepEqual(tree.projects[0].worktrees[0].workers.map(w => [w.name, w.status]), [["Claude Code", "unknown"]]);
+  assert.deepEqual(activeSummary(tree), { total: 1, working: 0, blocked: 0 });
+  pane.program = shell;
+  assert.equal(buildTree([p], cache, snap).projects[0].worktrees[0].workers.length, 0);
+});
+
 test("当前 pane 的 cwd 优先于启动目录，离线不会显示仍在运行", () => {
   const p = project("/repo", "server"), snap = empty();
   snap.machines.push({ name: "server", layout: "unavailable" });

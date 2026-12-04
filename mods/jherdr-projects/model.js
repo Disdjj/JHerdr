@@ -174,7 +174,8 @@ export function snapshotWorkers(snapshot) {
   const result = [];
   for (const [address, terminal] of raw) {
     const pane = panes.get(address), agent = agents.get(address), program = agent?.program || pane?.program || terminal.program;
-    if (!agent && !program?.agent && !terminal.status) continue;
+    // Herdr can identify Claude Code by its program key before it reports any agent status.
+    if (!agent && !program?.agent && program?.key !== "claude" && !terminal.status) continue;
     const parent = raw.get(terminal.parent);
     // Some CLI sessions only publish their startup cwd; the live pane is more accurate.
     const cwd = pane?.cwd || terminal.foreground?.cwd || terminal.cwd || parent?.foreground?.cwd || parent?.cwd;
