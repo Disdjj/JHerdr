@@ -92,3 +92,76 @@ test("布局仅接管原本指向官方 Changes 的侧栏位置", () => {
   assert.equal(buildLayout(make("changes")).children[1].content.mod, "jherdr-changes");
   assert.equal(buildLayout(make("personal")).children[1].content.mod, "personal");
 });
+
+test("草稿、文件和折叠按 Git 根目录与机器恢复，不缓存旧 diff", async () => {
+  let files = "?? one\0?? two\0", text = "old";
+  const c = new ChangesController(async (_cmd, args, { cwd }) => {
+    if (args.includes("--show-toplevel")) return ok(cwd.split("/src")[0] + "\n");
+    if (args.includes("status")) return ok(files);
+    return ok("");
+  }, async () => text);
+  async function visit(cwd, on = null) {
+    c.select({ cwd, on });
+    const s = c.state;
+    assert.equal(s.context, undefined);
+    assert.deepEqual(s.rows, []);
+    await c.refresh(s);
+    return s;
+  }
+  const a = await visit("/repo/src");
+  a.context.draft = "A";
+  c.selectFile(a, "two");
+  await c.load(a);
+  const b = await visit("/linked");
+  assert.equal(b.context.draft, "");
+  b.context.draft = "B";
+  c.selectFile(b, null);
+  const remote = await visit("/repo", "server");
+  assert.equal(remote.context.draft, "");
+  assert.equal(remote.path, "one");
+  remote.context.draft = "remote";
+  text = "new";
+  const back = await visit("/repo");
+  assert.equal(back.context.draft, "A");
+  assert.equal(back.path, "two");
+  assert.equal(back.rows[1].text, "new");
+  const again = await visit("/linked/src");
+  assert.equal(again.context.draft, "B");
+  assert.equal(again.collapsed, true);
+  assert.deepEqual(again.rows, []);
+  files = "?? one\0";
+  const removed = await visit("/repo");
+  assert.equal(removed.path, "one");
+  assert.equal(removed.context.draft, "A");
+  assert.equal((await visit("/repo", "server")).context.draft, "remote");
+});
+
+test("提交完成只清理原工作树中尚未改写的草稿，失败或修改时保留", async () => {
+  for (const mode of ["success", "edit", "failure"]) {
+    let finish;
+    const delayed = new Promise(resolve => { finish = resolve; });
+    const c = new ChangesController(async (_cmd, args, { cwd }) => {
+      if (args.includes("--show-toplevel")) return ok(cwd + "\n");
+      if (args.includes("status")) return ok("?? one\0");
+      if (args[0] === "commit") return delayed;
+      return ok("");
+    }, async () => "line");
+    c.select(local("/a"));
+    const a = c.state;
+    await c.refresh(a);
+    a.context.draft = "first";
+    const committing = c.commit(a, a.location, "first");
+    c.select(local("/b"));
+    await c.refresh(c.state);
+    const b = c.state;
+    b.context.draft = "first";
+    c.select(local("/a"));
+    await c.refresh(c.state);
+    if (mode === "edit") c.state.context.draft = "second";
+    finish(mode === "failure" ? { code: 1, stderr: "failed" } : ok(""));
+    if (mode === "failure") await assert.rejects(committing, /failed/);
+    else assert.equal(await committing, true);
+    assert.equal(b.context.draft, "first");
+    assert.equal(c.state.context.draft, mode === "failure" ? "first" : mode === "edit" ? "second" : "");
+  }
+});

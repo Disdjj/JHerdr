@@ -40,6 +40,11 @@ export function orderedProjects({ projects, sort }) {
   });
 }
 export const LABELS = { working: "运行中", blocked: "需要你", done: "已完成", idle: "空闲", unknown: "状态未知", offline: "离线" };
+const BLOCKED_LABELS = new Map([["question", "等待回复"], ["permission", "等待确认"], ["auth", "等待登录"], ["error", "出错"]]);
+export function statusLabel(worker) {
+  return (worker.status === "blocked" && BLOCKED_LABELS.get(worker.reason)) || LABELS[worker.status] || LABELS.unknown;
+}
+
 export const basename = (path) => String(path ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 export const normalize = (path) => {
   const value = String(path ?? "");
@@ -76,7 +81,9 @@ export function stateOf(raw) {
   return {
     version: 1,
     sort: Object.hasOwn(PROJECT_SORTS, source.sort) ? source.sort : "manual",
-    activeOnly: Boolean(source.activeOnly),
+    activeOnly: Boolean(source.activeOnly || source.attention),
+    attention: Boolean(source.attention),
+    hideEmpty: Boolean(source.hideEmpty),
     projects: (Array.isArray(source.projects) ? source.projects : []).filter(p => {
       if (!p || typeof p.id !== "string" || typeof p.root !== "string" || typeof p.commonDir !== "string" || unique.has(p.id)) return false;
       unique.add(p.id);
@@ -166,6 +173,16 @@ export async function readRepository(execute, folder, machine = null, knownCommo
   return { project: { id: projectId(machine, commonDir), machine, root, commonDir, name: basename(root), ...metadata }, worktrees };
 }
 
+// Only use names the host supplies. A shell path or a status glyph adds no task context.
+export function taskName(title, program, address, cwd) {
+  let text = (title || "").replace(/[\r\n\t]+/g, " ").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}~\/\\]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+  if (!text || /^(?:[~\/\\]|[a-z]:[\\/])|@/i.test(text)) return null;
+  const suffix = " | " + basename(cwd);
+  if (cwd && text.endsWith(suffix)) text = text.slice(0, -suffix.length).trim();
+  const generic = [address, program?.name, program?.key, "OpenAI Codex", "Claude Code", "Terminal"];
+  return generic.some(s => s?.toLowerCase() === text.toLowerCase()) ? null : text;
+}
+
 export function snapshotWorkers(snapshot) {
   const panes = new Map(snapshot.panes.filter(p => p.terminal).map(p => [p.terminal, p]));
   const agents = new Map(snapshot.agents.map(a => [a.address, a]));
@@ -175,20 +192,53 @@ export function snapshotWorkers(snapshot) {
   for (const [address, terminal] of raw) {
     const pane = panes.get(address), agent = agents.get(address), program = agent?.program || pane?.program || terminal.program;
     // Herdr can identify Claude Code by its program key before it reports any agent status.
-    if (!agent && !program?.agent && program?.key !== "claude" && !terminal.status) continue;
+    if (!terminal.parent && !agent && !program?.agent && program?.key !== "claude" && !terminal.status) continue;
     const parent = raw.get(terminal.parent);
     // Some CLI sessions only publish their startup cwd; the live pane is more accurate.
-    const cwd = pane?.cwd || terminal.foreground?.cwd || terminal.cwd || parent?.foreground?.cwd || parent?.cwd;
+    const sameHostParent = parent && machineOf(parent.address) === machineOf(address) ? parent : null;
+    const cwd = pane?.cwd || terminal.foreground?.cwd || terminal.cwd ||
+      panes.get(sameHostParent?.address)?.cwd || sameHostParent?.foreground?.cwd || sameHostParent?.cwd;
     const reported = agent?.status || pane?.status || terminal.status;
     const status = reported === "error" ? "blocked" : LABELS[reported] ? reported : "unknown";
-    result.push({ address, machine: machineOf(address), cwd, status,
-      name: program?.name || agent?.app || terminal.name || terminal.agent || address,
-      title: pane?.title || agent?.title || terminal.name || "",
+    const reason = reported === "error" || terminal.status === "error" ? "error" : terminal.report?.kind;
+    const title = pane?.title || agent?.title || terminal.title || "";
+    const name = pane?.name || agent?.pane_name || terminal.labels?.["jherdr.name"] ||
+      (terminal.parent && terminal.name) || taskName(title, program, address, cwd) ||
+      taskName(terminal.report?.title, program, address, cwd) || program?.name || agent?.app || terminal.name || terminal.agent || address;
+    result.push({ address, machine: machineOf(address), cwd, status, name, title, reason,
+      dispatchName: terminal.parent ? terminal.name : null, tab: pane?.tab || agent?.tab,
       program, parent: terminal.parent, pane: pane?.pane || agent?.pane,
       active: (snapshot.focused?.shown || snapshot.focused?.terminal) === address,
     });
   }
   return result;
+}
+
+// A worker has one owning checkout for counts and a separate dispatch link for navigation.
+function placeWorkers(workers, destinations) {
+  const byAddress = new Map(workers.map(w => [w.address, w]));
+  const owners = new Map(), childrenByParent = new Map();
+  function place(worker) {
+    if (owners.has(worker.address)) return owners.get(worker.address);
+    owners.set(worker.address, null); // Break a malformed parent cycle.
+    const parent = byAddress.get(worker.parent);
+    const parentOwner = parent && place(parent);
+    const own = destinations.find(({ p, w }) => p.machine === worker.machine && contains(w.path, worker.cwd));
+    const owner = own || (parent?.machine === worker.machine && parentOwner);
+    if (!owner) return null;
+    owners.set(worker.address, owner);
+    if (owner.p.offline) worker.status = "offline";
+    worker.worktreeId = owner.w.id;
+    worker.nested = owner === parentOwner;
+    owner.w.workers.push(worker);
+    if (parentOwner) {
+      if (!childrenByParent.has(parent.address)) childrenByParent.set(parent.address, []);
+      childrenByParent.get(parent.address).push(worker);
+    }
+    return owner;
+  }
+  for (const worker of workers) place(worker);
+  return childrenByParent;
 }
 
 export function buildTree(projects, cache, snapshot) {
@@ -202,10 +252,7 @@ export function buildTree(projects, cache, snapshot) {
   qualifyProjects(trees);
   // Longest matching checkout wins: nested repositories must not steal each other's agents.
   const destinations = trees.flatMap(p => p.worktrees.map(w => ({ p, w }))).sort((a, b) => normalize(b.w.path).length - normalize(a.w.path).length);
-  for (const worker of workers) {
-    const found = destinations.find(({ p, w }) => p.machine === worker.machine && contains(w.path, worker.cwd));
-    if (found) found.w.workers.push({ ...worker, status: found.p.offline ? "offline" : worker.status });
-  }
+  const childrenByParent = placeWorkers(workers, destinations);
   const linkedSpaces = new Set();
   for (const space of snapshot.spaces) {
     const tabs = new Map((space.tabs || []).map(tab => [tab.id, tab]));
@@ -232,29 +279,32 @@ export function buildTree(projects, cache, snapshot) {
     }
     project.active = project.worktrees.some(w => w.active);
   }
-  return { projects: trees, otherSpaces: snapshot.spaces.filter(s => !linkedSpaces.has(s.id)) };
+  const otherSpaces = snapshot.spaces.filter(s => !linkedSpaces.has(s.id));
+  const loose = workers.filter(w => !w.worktreeId && w.tab && (!w.machine ||
+    snapshot.machines.some(m => m.name === w.machine && m.layout === "ready")));
+  const looseTabs = new Set(loose.map(w => w.tab));
+  const availableSpaces = otherSpaces.filter(s => !s.machine ||
+    snapshot.machines.some(m => m.name === s.machine && m.layout === "ready"));
+  // A space summary is only a fallback when the host did not supply individual agents.
+  const aggregate = availableSpaces.filter(s => s.status && !s.tabs?.some(tab => looseTabs.has(tab.id)));
+  return { projects: trees, otherSpaces, availableSpaces, childrenByParent, loose, aggregate };
+}
+
+function activeItems(tree) {
+  const items = [];
+  for (const project of tree.projects) {
+    if (project.offline) continue;
+    for (const w of project.worktrees) items.push(...w.workers.filter(worker => worker.status !== "offline"));
+  }
+  items.push(...tree.loose);
+  for (const space of tree.aggregate) items.push({ space: space.id, status: space.status, active: space.active });
+  return items;
 }
 
 export function activeSummary(tree) {
-  let total = 0, working = 0, blocked = 0;
-  for (const project of tree.projects) {
-    if (project.offline) continue;
-    for (const worktree of project.worktrees) {
-      for (const worker of worktree.workers) {
-        if (worker.status === "offline") continue;
-        total++;
-        if (worker.status === "working") working++;
-        else if (worker.status === "blocked") blocked++;
-      }
-    }
-  }
-  for (const space of tree.otherSpaces) {
-    if (!space.status) continue;
-    total++;
-    if (space.status === "working") working++;
-    else if (space.status === "blocked") blocked++;
-  }
-  return { total, working, blocked };
+  const items = activeItems(tree);
+  return { total: items.length, working: items.filter(a => a.status === "working").length,
+    blocked: items.filter(a => a.status === "blocked").length };
 }
 
 export function visibleOtherSpaces(otherSpaces, query = "", activeOnly = false) {
@@ -265,27 +315,38 @@ export function visibleOtherSpaces(otherSpaces, query = "", activeOnly = false) 
   );
 }
 
-export function flattenTree(tree, folded = {}, query = "", activeOnly = false) {
+export function flattenTree(tree, folded = {}, query = "", activeOnly = false, expandedWorkers = new Set(), { attention = false, hideEmpty = false } = {}) {
   const rows = [], q = query.trim().toLowerCase();
   const match = (...s) => !q || s.filter(Boolean).join(" ").toLowerCase().includes(q);
   for (const project of tree.projects) {
-    if (activeOnly && project.offline) continue;
+    if ((activeOnly || attention) && project.offline) continue;
     const full = match(project.name, project.root, project.machine);
     const children = [];
     for (const worktree of project.worktrees) {
-      const liveWorkers = activeOnly ? worktree.workers.filter(w => w.status !== "offline") : worktree.workers;
-      if (activeOnly && !liveWorkers.length) continue;
+      if (hideEmpty && !q && !worktree.main && !worktree.active && !worktree.workers.length) continue;
+      const liveWorkers = attention ? worktree.workers.filter(needsAttention) : activeOnly ? worktree.workers.filter(w => w.status !== "offline") : worktree.workers;
+      if ((activeOnly || attention) && !liveWorkers.length) continue;
       const branchMatch = match(worktree.name, worktree.path);
       const workers = [];
-      for (const worker of liveWorkers) {
-        const direct = match(worker.name, worker.title, worker.address, LABELS[worker.status]);
-        if (direct || full || branchMatch) workers.push({ kind: "worker", key: worker.address, project, worktree, worker, depth: 2, direct });
+      function appendWorker(worker, depth, parentKey, showAll) {
+        // A child in its own checkout also gets a shortcut under the dispatching agent.
+        const shortcut = worker.worktreeId !== worktree.id;
+        const key = shortcut ? `child:${worker.parent}:${worker.address}` : worker.address;
+        const tasks = shortcut || attention ? [] : tree.childrenByParent.get(worker.address) || [];
+        const direct = match(worker.name, worker.dispatchName, worker.program?.name, worker.title, worker.address, LABELS[worker.status], statusLabel(worker), needsAttention(worker) && "需要我");
+        const expanded = tasks.length > 0 && (Boolean(q) || expandedWorkers.has(worker.address));
+        const index = workers.length;
+        workers.push({ kind: "worker", key, project, worktree, worker, depth, direct, parentKey, expanded,
+          taskCount: tasks.length, workingCount: tasks.filter(t => t.status === "working").length });
+        if (expanded) for (const task of tasks) appendWorker(task, depth + 1, key, showAll || direct);
+        if (!showAll && !direct && workers.length === index + 1) workers.pop();
       }
+      for (const worker of liveWorkers) if (attention || !worker.nested) appendWorker(worker, 2, worktree.id, full || branchMatch);
       if (!full && !branchMatch && !workers.length) continue;
       children.push({ kind: "worktree", key: worktree.id, project, worktree, depth: 1, direct: branchMatch });
       if (q || !folded[worktree.id]) children.push(...workers);
     }
-    if (activeOnly ? !children.length : (!full && !children.length)) continue;
+    if ((activeOnly || attention) ? !children.length : (!full && !children.length)) continue;
     rows.push({ kind: "project", key: project.id, project, depth: 0, direct: full });
     if (q || !folded[project.id]) rows.push(...children);
   }
@@ -303,4 +364,107 @@ export function firstSearchHit(rows, query) {
     if (exact) return exact;
   }
   return rows.find(row => row.direct);
+}
+
+export const needsAttention = item => item.status === "blocked" || item.status === "done";
+
+export function pendingItems(tree) {
+  const pending = activeItems(tree).filter(needsAttention);
+  // Keep the project tree stable. Only the jump command prioritizes unanswered questions.
+  return pending.sort((a, b) => Number(b.status === "blocked") - Number(a.status === "blocked"));
+}
+
+// A viewed "done" disappears before the next jump. Keep the remaining order
+// so a blocked task cannot send the user back to the start on each keystroke.
+export function nextPendingItem(items, previous, current) {
+  const key = item => item.address || "space:" + item.space;
+  const index = items.findIndex(item => item.active);
+  let next = items[0];
+  if (index >= 0) next = items[(index + 1) % items.length];
+  else if (current && previous?.address === current) next = items.find(item => key(item) === previous.following) || next;
+  if (!next) return null;
+  const following = items[(items.indexOf(next) + 1) % items.length];
+  return { item: next, cursor: { address: next.address, following: key(following) } };
+}
+
+export function rememberFocus(recent, snap) {
+  const address = snap.focused?.shown || snap.focused?.terminal;
+  if (!address || address === recent[0]) return recent;
+  return [address, ...recent.filter(a => a !== address)].slice(0, 100);
+}
+
+export function lastWorker(worktree, recent) {
+  if (!worktree.workers?.length) return null;
+  for (const address of recent || []) {
+    const found = worktree.workers.find(w => w.address === address && w.pane && w.status !== "offline");
+    if (found) return found;
+  }
+  return null;
+}
+
+// Only send compact navigation targets into the picker, never the terminal snapshot.
+export function switchTargets(tree, snap, recent) {
+  const rows = [], listed = new Set();
+  const add = (kind, name, context, target, extra = []) => {
+    const index = target.address ? recent.indexOf(target.address) : -1;
+    rows.push({ kind, name, context, ...target, rank: index < 0 ? Infinity : index,
+      search: [name, context, ...extra].filter(Boolean).join(" ").toLowerCase() });
+  };
+  const addWorker = (worker, context) => {
+    listed.add(worker.address);
+    add("worker", worker.name, context, { address: worker.address, status: worker.status, reason: worker.reason, program: worker.program },
+      [worker.program?.name, worker.dispatchName, worker.title, worker.address, LABELS[worker.status], statusLabel(worker), needsAttention(worker) && "需要我"]);
+  };
+  for (const p of tree.projects) {
+    if (p.offline) continue;
+    const project = [p.name, p.qualifier, p.machine].filter(Boolean).join(" · ");
+    const folder = w => {
+      const space = w.spaces.find(s => s.active) || w.spaces[0];
+      return { path: w.path, machine: p.machine, branch: w.name, space: space?.id,
+        tab: space?.tabId, resume: lastWorker(w, recent)?.address };
+    };
+    const root = p.worktrees[0] || { name: p.name, path: p.root, spaces: [], workers: [] };
+    if (!root.prunable) add("project", p.name, [p.machine, p.root].filter(Boolean).join(" · "), folder(root));
+    for (const w of p.worktrees) {
+      if (w.prunable) continue;
+      add("worktree", w.name, project, folder(w), [w.path]);
+      for (const worker of w.workers) addWorker(worker, project + " / " + w.name);
+    }
+  }
+  const tabs = new Map(snap.spaces.flatMap(space => space.tabs.map(tab => [tab.id, { space, tab }])));
+  for (const w of tree.loose) addWorker(w, tabs.get(w.tab)?.space.name || w.cwd);
+  for (const pane of snap.panes) {
+    const item = tabs.get(pane.tab);
+    if (!item || !pane.terminal || listed.has(pane.terminal)) continue;
+    const { space, tab } = item;
+    if (space.machine && !snap.machines.some(m => m.name === space.machine && m.layout === "ready")) continue;
+    const title = taskName(pane.title, pane.program, pane.terminal);
+    add("terminal", pane.name || (tab.named && tab.name) || title || pane.program?.name || "终端",
+      [space.name, space.machine, pane.branch || basename(pane.cwd)].filter(Boolean).join(" · "),
+      { address: pane.terminal }, [pane.cwd, tab.name, space.machine]);
+  }
+  const current = snap.focused?.shown || snap.focused?.terminal;
+  return rows.sort((a, b) => a.rank - b.rank).map(({ rank, ...row }) => ({
+    ...row, recent: rank !== Infinity, current: Boolean(current && row.address === current),
+  }));
+}
+
+export function searchTargets(rows, query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return rows;
+  const words = q.split(/\s+/);
+  const score = row => row.name.toLowerCase() === q || row.address === q ? 0 :
+    row.name.toLowerCase().startsWith(q) ? 1 : row.name.toLowerCase().includes(q) ? 2 : 3;
+  return rows.filter(r => words.every(w => r.search.includes(w))).sort((a, b) => score(a) - score(b));
+}
+
+export function currentWorktree(tree, snap) {
+  const focus = snap.focused, space = snap.spaces.find(s => s.active);
+  if (!focus || !space || focus.space !== space.id || !space.tabs.some(tab => tab.active && tab.id === focus.tab)) return null;
+  const candidates = tree.projects.filter(p => !p.offline && (p.machine ?? null) === (space.machine ?? null))
+    .flatMap(p => p.worktrees);
+  const worker = candidates.find(w => w.workers.some(a => a.active));
+  if (worker) return worker;
+  const cwd = focus.cwd || snap.panes.find(p => p.pane === focus.pane && p.tab === focus.tab)?.cwd;
+  return candidates.filter(w => contains(w.path, cwd)).sort((a, b) => b.path.length - a.path.length)[0] || null;
 }

@@ -43,6 +43,8 @@ export class ChangesController {
     this.exec = exec;
     this.readText = readText;
     this.writes = new Set();
+    // Keep drafts in this window only. Never restore on cwd alone, or cache Git output.
+    this.contexts = new Map();
   }
 
   // Each visit owns its own pending reads, including a return from A to B to A.
@@ -52,6 +54,26 @@ export class ChangesController {
     return true;
   }
 
+  bindContext(s) {
+    const key = this.writeKey(s);
+    if (!this.contexts.has(key)) this.contexts.set(key, { draft: "", path: null, collapsed: false });
+    const context = this.contexts.get(key);
+    if (s.context !== context) {
+      s.context = context;
+      s.path = context.path;
+      s.collapsed = context.collapsed;
+      s.revealFile = true;
+    }
+  }
+
+  selectFile(s, path) {
+    if (s !== this.state || !s.context) return;
+    s.context.path = s.path = path;
+    s.context.collapsed = s.collapsed = !path;
+    s.revealFile = true;
+    s.rows = [];
+  }
+
   async refresh(s) {
     if (s !== this.state || !s.location || s.loading) return;
     s.loading = true;
@@ -59,7 +81,12 @@ export class ChangesController {
       const snapshot = await readChanges(this.exec, s.location, () => s === this.state);
       if (s !== this.state) return;
       Object.assign(s, snapshot, { error: null });
-      if (!s.files.some(f => f.path === s.path)) s.path = s.collapsed ? null : s.files[0]?.path;
+      this.bindContext(s);
+      if (s.path && !s.files.some(f => f.path === s.path)) {
+        s.context.path = s.path = null;
+        s.revealFile = true;
+      }
+      if (!s.path && !s.collapsed) s.context.path = s.path = s.files[0]?.path || null;
       await this.load(s);
     } catch (e) {
       if (s === this.state) Object.assign(s, { error: String(e.message || e), root: null, files: [], rows: [], limited: false });
@@ -88,10 +115,12 @@ export class ChangesController {
   async commit(s, location, message) {
     if (!message.trim() || !this.canCommit(s, location)) return false;
     const target = { cwd: s.root, on: s.location.on }, key = this.writeKey(s);
+    const context = s.context;
     this.writes.add(key);
     try {
       output(await this.exec("git", ["add", "-A"], target));
       output(await this.exec("git", ["commit", "-m", message.trim()], target));
+      if (context?.draft === message) context.draft = "";
       return true;
     } finally { this.writes.delete(key); }
   }
