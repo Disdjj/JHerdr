@@ -1,8 +1,9 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, panes, spaces, terminals, machines, focused, shared, setShared, exec, run, theme,
-  props, checking, pickFolder, knownAgents, nextCommand, openOverlay, closeOverlay, setAgentOrder, appHome, home, settings, readTextFile, notify } from "herdr";
-import { STATE_KEY, LABELS, PROJECT_SORTS, orderedProjects, stateOf, moveProject, dropProject, forgetProject, buildTree, flattenTree, firstSearchHit, activeSummary, visibleOtherSpaces, activeZedFolder, contains, basename, normalize } from "./model.js";
+  props, checking, layout, hc, pickFolder, knownAgents, nextCommand, openOverlay, closeOverlay, setAgentOrder, appHome, home, settings, readTextFile, notify } from "herdr";
+import { Switcher, focusTerminal } from "./switcher.js";
+import { currentWorktree, statusLabel, nextPendingItem, pendingItems, rememberFocus, lastWorker, switchTargets, STATE_KEY, LABELS, PROJECT_SORTS, orderedProjects, stateOf, moveProject, dropProject, forgetProject, buildTree, flattenTree, firstSearchHit, activeSummary, visibleOtherSpaces, activeZedFolder, contains, basename, normalize } from "./model.js";
 import { RepositoryController, readAgentCatalog, openActiveFolderInZed, removeWorktree } from "./controller.js";
 import { AgentSettings, agentIcon } from "./agent-settings.js";
 
@@ -22,15 +23,45 @@ const state = () => stateOf(shared(STATE_KEY));
 const save = value => setShared(STATE_KEY, value);
 const statusColor = (status, t) => ({ working: "#A5C68D", blocked: "#E6B56D", done: "#8BB8DA", idle: t.dim, offline: t.dim, unknown: t.dim })[status] || t.dim;
 
+function findBlock(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children || []) {
+    const result = findBlock(child, id);
+    if (result) return result;
+  }
+}
+
+// The sidebar and toolbar are two copies of this mod in one native layout.
+// Share just navigation data in memory, never host handles or terminal output.
+let navigation;
+function attachNavigation() {
+  navigation ??= { users: 0, recent: [], cache: {}, panels: new Map() };
+  navigation.users++;
+  return navigation;
+}
+
 export default class Projects extends View {
   init(_props, cx) {
     if (props()?.zedToolbar) {
-      if (!checking()) cx.spawn(async () => {
-        for (;;) if (await nextCommand() === "open-zed") await this.openZed();
+      if (checking()) return;
+      this.nav = attachNavigation();
+      cx.spawn(async () => {
+        for (;;) {
+          const command = await nextCommand();
+          if (command === "open-zed") await this.openZed();
+          else if (findBlock(layout(), "sidebar")?.hidden) this.navigate(command);
+        }
       });
       return;
     }
     if (props()?.removeWorktree) return;
+    if (props()?.targets) { this.switcher = new Switcher(cx); return; }
+    if (props()?.rename) {
+      this.rename = InputState.new({ value: props().rename.name, placeholder: "留空恢复自动标题" });
+      this.rename.on("submit", (_e, cx) => this.renameTask(cx));
+      if (!checking()) this.rename.focus();
+      return;
+    }
     if (props()?.agentSettings) {
       this.agentSettings = new AgentSettings(() => catalogFor(null), programFile(), cx);
       return;
@@ -45,6 +76,7 @@ export default class Projects extends View {
     this.items = [];
     this.message = null;
     this.activeFolded = {};
+    this.expandedWorkers = new Set();
     this.undoToken = 0;
     this.undoToast = null;
     if (props()?.menu) {
@@ -59,8 +91,13 @@ export default class Projects extends View {
       });
       return;
     }
-    this.input = InputState.new({ placeholder: "搜索项目、分支或 Worker" });
-    this.input.on("change", (_e, cx) => { this.query = this.input.value(); this.selected = null; cx.notify(); });
+    this.input = InputState.new({ placeholder: "搜索项目、分支或任务" });
+    this.input.on("change", (_e, cx) => {
+      this.query = this.input.value();
+      this.selected = null;
+      this.scroll.scroll_to_item(0);
+      cx.notify();
+    });
     this.input.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
     this.input.on("submit", (_e, cx) => {
@@ -70,6 +107,8 @@ export default class Projects extends View {
     this.controller = new RepositoryController({ execute: exec, readState: state, writeState: save, snapshot, listAgents: enabledAgents, avatarScript: appHome() + "/data/jherdr/bin/github-avatar.mjs", changed: () => cx.notify() });
     // `check` must never discover projects or write persistent user state.
     if (checking()) return;
+    this.nav = attachNavigation();
+    this.nav.cache = this.controller.cache;
     if (shared("jherdr.undo")) setShared("jherdr.undo", null);
     cx.spawn(async () => this.controller.refresh());
     cx.timer.every(10000, cx => { cx.spawn(async () => this.controller.refresh()); });
@@ -77,6 +116,7 @@ export default class Projects extends View {
       for (;;) {
         const command = await nextCommand();
         if (command === "focus") this.handle.focus();
+        else if (["switch", "previous", "next-pending"].includes(command)) this.navigate(command);
         else if (command === "agent-settings") this.showAgentSettings();
         else if (command === "agents-updated") await this.controller.invalidateLaunchers();
         else if (command === "refresh") await this.controller.refresh(true);
@@ -94,7 +134,88 @@ export default class Projects extends View {
     });
   }
 
-  close() { if (this.controller) this.controller.stopped = true; }
+  close() {
+    if (this.controller) this.controller.stopped = true;
+    if (this.nav && --this.nav.users === 0 && navigation === this.nav) navigation = null;
+  }
+
+  navigate(command) {
+    if (command === "switch") this.quickSwitch();
+    else if (command === "previous") this.previous();
+    else if (command === "next-pending") this.nextPending();
+  }
+
+  // The native tabs mod remembers a panel per space. Let it finish its own
+  // selection first, then refine that choice when several checkouts share a space.
+  syncPanel(tree, snap, cx) {
+    const key = currentWorktree(tree, snap)?.id;
+    if (!key) { this.nav.panelKey = null; return; }
+    const panel = findBlock(layout(), "panel"), body = findBlock(panel, "panel-body");
+    if (!body) return;
+    const visible = panel.hidden ? null : body.active;
+    if (this.nav.panelKey !== key) {
+      this.nav.panelKey = key;
+      const visit = this.nav.panelVisit = {};
+      this.nav.restoring = true;
+      cx.timer.after(80, cx => {
+        if (this.nav.panelKey !== key || this.nav.panelVisit !== visit) return;
+        const current = snapshot();
+        if (currentWorktree(buildTree(state().projects, this.nav.cache, current), current)?.id !== key) {
+          this.nav.panelKey = null;
+          return;
+        }
+        this.nav.restoring = false;
+        const want = this.nav.panels.get(key);
+        const enabled = shared("workspace.panels") ?? ["files", "changes"];
+        const now = findBlock(layout(), "panel");
+        if (now && want !== undefined && (want === null || enabled.includes(want))) {
+          if (!want && !now.hidden) run("layout.hide", { id: "panel" });
+          if (want && (now.hidden || findBlock(now, "panel-body")?.active !== want)) {
+            run("layout.select", { stack: "panel-body", child: want });
+            run("layout.show", { id: "panel" });
+          }
+        }
+        cx.notify();
+      });
+    } else if (!this.nav.restoring && [null, "changes", "files"].includes(visible)) this.nav.panels.set(key, visible);
+  }
+
+  quickSwitch() {
+    const snap = snapshot();
+    const tree = buildTree(orderedProjects(state()), this.nav.cache, snap);
+    const targets = switchTargets(tree, snap, this.nav.recent);
+    openOverlay({ mod: MOD, kind: "dialog", width: 540, height: 392, props: { targets } });
+  }
+
+  previous() {
+    const snap = snapshot(), current = snap.focused?.shown || snap.focused?.terminal;
+    const previous = this.nav.recent.find(address => address !== current && snap.panes.some(p => p.terminal === address));
+    if (previous) focusTerminal(previous);
+    else notify({ title: "没有上一个可返回的会话" });
+  }
+
+  nextPending() {
+    const snap = snapshot();
+    const pending = pendingItems(buildTree(orderedProjects(state()), this.nav.cache, snap));
+    const next = nextPendingItem(pending, this.nav.cursor, snap.focused?.shown || snap.focused?.terminal);
+    this.nav.cursor = next?.cursor;
+    if (!next) { notify({ title: "暂无待处理任务" }); return; }
+    if (next.item.space) run("space.select", { id: next.item.space });
+    else this.openWorker(next.item);
+  }
+
+  renameTask(cx) {
+    if (this.saving) return;
+    const { rename, overlay } = props(), name = this.rename.value().trim();
+    this.saving = true;
+    cx.spawn(async cx => {
+      try {
+        const result = await hc(["label", rename.address, "jherdr.name=" + name]);
+        if (result.code !== 0) throw new Error(result.stderr.trim() || "重命名失败");
+        closeOverlay(overlay);
+      } catch (e) { this.message = String(e.message || e); this.saving = false; cx.notify(); }
+    });
+  }
 
   showAgentSettings() {
     openOverlay({ mod: MOD, kind: "dialog", width: 660, height: 452, props: { agentSettings: true } });
@@ -187,12 +308,13 @@ export default class Projects extends View {
     return s.activeOnly ? this.activeFolded : s.folded;
   }
 
-  setActiveOnly(activeOnly) {
+  setActiveOnly(activeOnly, attention = false) {
     const s = state();
-    if (s.activeOnly === activeOnly) return;
+    if (s.activeOnly === activeOnly && s.attention === attention) return;
     this.activeFolded = {};
     this.selected = null;
-    save({ ...s, activeOnly });
+    this.scroll?.scroll_to_item(0);
+    save({ ...s, activeOnly, attention });
   }
 
   fold(key, value) {
@@ -205,8 +327,16 @@ export default class Projects extends View {
     save(s);
   }
 
+  foldRow(row, folded) {
+    if (row.kind !== "worker") return this.fold(row.key, folded);
+    if (folded) this.expandedWorkers.delete(row.worker.address);
+    else this.expandedWorkers.add(row.worker.address);
+  }
+
   openWorktree(project, worktree, argv) {
     if (project.offline || worktree.prunable) return;
+    const last = !argv && lastWorker(worktree, this.nav?.recent || props()?.recent);
+    if (last && panes().some(p => p.terminal === last.address)) return focusTerminal(last.address);
     const all = spaces().filter(s => (s.machine ?? null) === (project.machine ?? null));
     const tabs = new Map(all.flatMap(s => s.tabs.map(tab => [tab.id, s])));
     const pane = panes().find(p => tabs.has(p.tab) && contains(worktree.path, p.cwd));
@@ -232,22 +362,21 @@ export default class Projects extends View {
       if (!this.query.trim()) this.fold(row.key, false);
       this.openWorktree(row.project, row.worktree);
     }
-    else if (row.kind === "worker" && !row.project.offline) this.openWorker(row.worker);
+    else if (row.kind === "worker" && row.worker.status !== "offline") {
+      if (row.taskCount && !this.query.trim()) this.foldRow(row, false);
+      this.openWorker(row.worker);
+    }
     else if (row.kind === "space") run("space.select", { id: row.space.id });
     cx.notify();
   }
 
   openWorker(worker) {
-    // Resolve live panes at click time: a background worker may already have been
-    // kept since the row/menu was rendered. Reuse its tab instead of opening a peek.
-    const pane = panes().find(p => p.terminal === worker.address);
-    if (pane) run("pane.focus", { pane: pane.pane });
-    else run("terminal.keep", { terminal: worker.address, place: "tab" });
+    focusTerminal(worker.address);
   }
 
   context(row) {
     if (row.kind === "space") return;
-    openOverlay({ mod: MOD, kind: "popup", width: 270, props: { menu: row.kind, project: row.project, worktree: row.worktree, worker: row.worker } });
+    openOverlay({ mod: MOD, kind: "popup", width: 270, props: { menu: row.kind, recent: this.nav.recent, project: row.project, worktree: row.worktree, worker: row.worker } });
   }
 
   newWorktree(project) {
@@ -335,18 +464,26 @@ export default class Projects extends View {
     else if (e.key === "end") next = rows.length - 1;
     else if (e.key === "enter" && row) { this.activate(row, cx); cx.stop_propagation(); return; }
     else if (e.key === "right" && row) {
-      if (row.kind === "project" || row.kind === "worktree") this.fold(row.key, false);
+      if (row.taskCount) {
+        if (row.expanded && rows[old + 1]?.parentKey === row.key) next = old + 1;
+        else this.foldRow(row, false);
+      } else if (row.kind === "project" || row.kind === "worktree") this.fold(row.key, false);
       else this.activate(row, cx);
     } else if (e.key === "left" && row) {
-      if ((row.kind === "project" || row.kind === "worktree") && !this.foldedMap()[row.key]) this.fold(row.key, true);
-      else { const parent = row.kind === "worker" ? row.worktree.id : row.project?.id; next = Math.max(0, rows.findIndex(r => r.key === parent)); }
+      if (!this.query.trim() && (row.expanded || ((row.kind === "project" || row.kind === "worktree") && !this.foldedMap()[row.key]))) this.foldRow(row, true);
+      else { const parent = row.parentKey || row.project?.id; next = Math.max(0, rows.findIndex(r => r.key === parent)); }
     } else if ((e.key === "space" || e.key === "f10") && row) this.context(row);
     else if (e.key === "tab") { this.input.focus(); cx.stop_propagation(); return; }
     else return;
     this.handle.focus();
     this.selected = rows[next]?.key || null;
-    this.scroll.scroll_to_item(next);
+    this.reveal(rows[next]);
     cx.stop_propagation(); cx.notify();
+  }
+
+  reveal(row) {
+    const index = this.items.indexOf(row);
+    if (index >= 0) this.scroll.scroll_to_item(index + (index >= this.treeLength ? 1 : 0));
   }
 
   button(id, name, action, t, glyph, disabled = false) {
@@ -385,9 +522,10 @@ export default class Projects extends View {
   }
 
   status(worker, t) {
+    if (worker.status === "idle") return div().size(5).rounded(3).bg(t.dim).flex_none().tooltip("空闲");
     return h_flex().gap(4).flex_none().items_center().text_size(10.5).text_color(statusColor(worker.status, t))
-      .child(div().child(worker.status === "blocked" ? "!" : worker.status === "idle" ? "○" : "●"))
-      .child(LABELS[worker.status] || LABELS.unknown);
+      .child(div().child(worker.status === "blocked" ? "!" : "●"))
+      .child(statusLabel(worker));
   }
 
   worktreeActions(line, row, t) {
@@ -407,29 +545,30 @@ export default class Projects extends View {
       const hint = !catalog ? "正在读取 Agent…" : catalog.error ? "Agent 加载失败" : "无可用 Agent";
       return group.child(line.child(div().text_size(10).text_color(t.dim).child(hint)));
     }
-    const strip = h_flex().items_center().children(catalog.agents.map(agent => {
+    const slots = Math.max(1, Math.floor(((this.sidebarWidth || 295) - 158) / 22));
+    const overflow = catalog.agents.length > slots;
+    const shown = overflow ? catalog.agents.slice(0, slots - 1) : catalog.agents;
+    let strip = h_flex().items_center().children(shown.map(agent => {
       const label = `在 ${worktree.name} 启动 ${agent.name}`;
       return h_flex().id(`launch-${row.key}-${agent.key}`).size(22).flex_none().items_center().justify_center()
         .rounded(4).cursor_pointer().tooltip(label).accessibility_label(label).hover(el => el.bg(t.selected))
         .on_click((_e, cx) => { cx.stop_propagation(); this.openWorktree(project, worktree, agent.run); })
         .child(agentIcon(agent, t, 15));
     }));
-    // Keep enough space to read the branch when the sidebar is narrow or more agents are installed.
-    if ((this.sidebarWidth ?? 295) - catalog.agents.length * 22 < 150) {
-      return group.child(line).child(strip.w_full().pl(40).pb(3).flex_wrap());
-    }
+    if (overflow) strip = strip.child(this.button("launch-more-" + row.key, "全部 Agent 与工作树操作", () => this.context(row), t, "more"));
     return group.child(line.child(strip.flex_none()));
   }
 
-  row(row, t, folded, marked, activeOnly = false) {
+  row(row, t, folded, marked, { activeOnly, attention }) {
     const { kind, project, worktree, worker } = row;
-    const isFolded = Boolean(folded[row.key]) && !this.query.trim();
+    const isFolded = kind === "worker" ? !row.expanded : Boolean(folded[row.key]) && !this.query.trim();
     const canDrag = kind === "project" && !activeOnly && !this.query.trim();
     const active = marked === row.key;
     const selected = this.selected === row.key || (this.inputFocused && this.query.trim() && this.selected == null && row === this.firstMatch);
     const label = kind === "project" ? project.name : kind === "worktree" ? worktree.name : kind === "worker" ? worker.name : row.space.name;
-    const tip = kind === "project" ? `${project.root}${project.error ? `\n${project.error}` : ""}` : kind === "worktree" ? `${worktree.path}${worktree.locked ? "\n已锁定" : ""}${worktree.prunable ? "\n工作目录已不可用" : ""}` : kind === "worker" ? `${worker.title}\n${worker.address} · ${worker.cwd}` : row.space.folder;
-    let line = h_flex().id(`row-${row.key}`).h(kind === "project" ? 32 : 27).flex_none().pl([5, 21, 62][row.depth]).pr(6)
+    const tip = kind === "project" ? `${project.root}${project.error ? `\n${project.error}` : ""}` : kind === "worktree" ? `${worktree.path}${worktree.locked ? "\n已锁定" : ""}${worktree.prunable ? "\n工作目录已不可用" : ""}` : kind === "worker" ? [...new Set([worker.name, worker.program?.name, worker.dispatchName, worker.cwd].filter(Boolean))].join("\n") : row.space.folder;
+    const indent = row.depth < 2 ? [5, 21][row.depth] : 45 + Math.min(row.depth - 2, 3) * 16;
+    let line = h_flex().id(`row-${row.key}`).h(kind === "project" ? 32 : 27).flex_none().pl(indent).pr(6)
       .gap(5).items_center().rounded(5).text_size(12.5).cursor_pointer().tooltip(tip)
       .text_color(kind === "project" ? t.foreground : t.muted)
       .when(active, el => el.bg(t.selected).text_color(t.foreground))
@@ -444,6 +583,12 @@ export default class Projects extends View {
       .on_mouse_up("left", (e, cx) => this.endProjectDrag(cx, row, e))
       .on_mouse_down("right", () => this.context(row))
       .on_click((_e, cx) => { if (!this.suppressRowClick) this.activate(row, cx); });
+    if (kind === "project") line = line.on_hover((inside, cx) => {
+      if (inside !== (this.hoveredProject === row.key)) {
+        this.hoveredProject = inside ? row.key : null;
+        cx.notify();
+      }
+    });
     if (canDrag) {
       const drag = this.projectDrag;
       line = line.relative().cursor_grab()
@@ -451,48 +596,71 @@ export default class Projects extends View {
         .when(drag?.target === row.key, el => el.child(div().absolute().left(4).right(4).h(2).bg(t.accent)
           .when(drag.after, bar => bar.bottom(0)).when(!drag.after, bar => bar.top(0))));
     }
-    if ((kind === "project" || kind === "worktree") && (this.query.trim() || (kind === "worktree" && !worktree.workers.length))) {
-      line = line.child(div().w(12).flex_none());
-    } else if (kind === "project" || kind === "worktree") line = line.child(div().id(`fold-${row.key}`).w(12).h(24).flex_none().flex().items_center().justify_center()
+    const toggle = (_e, cx) => { cx.stop_propagation(); this.foldRow(row, !isFolded); cx.notify(); };
+    const canFold = kind === "project" || (kind === "worktree" && worktree.workers.length) || row.taskCount;
+    if (canFold && !this.query.trim()) line = line.child(div().id(`fold-${row.key}`).w(12).h(24).flex_none().flex().items_center().justify_center()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .tooltip(isFolded ? "展开" : "收起").on_click((_e, cx) => { cx.stop_propagation(); this.fold(row.key); cx.notify(); })
+      .tooltip(isFolded ? "展开" : "收起").on_click(toggle)
       .child(icon(isFolded ? "chevron-right" : "chevron-down", 11)));
+    else if (kind !== "space") line = line.child(div().w(12).flex_none());
     if (kind === "project") {
       const avatar = this.controller.avatars.get(project.githubOwner)?.path;
       line = line.child(h_flex().size(19).flex_none().rounded(5).overflow_hidden().items_center().justify_center()
         .bg(t.raised).child(avatar ? image(avatar).size(19) : icon("folder", 14).text_color(t.muted)));
-    } else if (kind === "worktree") line = line.child(icon("git-branch", 12));
+    } else if (kind === "worktree") line = line.child(icon("git-branch", 12).text_color(worktree.active ? t.accent : t.dim));
     else if (kind === "worker") line = line.child(agentIcon(worker.program, t));
-    const title = div().min_w(0).truncate().when(kind === "project", el => el.font_medium()).child(label);
+    const title = div().min_w(0).truncate().when(kind === "project" || worktree?.active && kind === "worktree", el => el.font_medium().text_color(t.foreground)).child(label);
     if (kind === "project" && project.qualifier) {
       line = line.child(v_flex().flex_1().min_w(0).child(title)
         .child(div().text_size(10).text_color(t.dim).truncate().child(project.qualifier))).h(40);
+    } else if (row.taskCount) {
+      const summary = `${row.taskCount} 个子任务${row.workingCount ? ` · ${row.workingCount} 个运行中` : ""}`;
+      const disclosure = div().text_size(10.5).text_color(t.dim).truncate().tooltip(summary).child(summary);
+      line = line.h(40).child(v_flex().flex_1().min_w(0).child(title).child(disclosure
+        .when(!this.query.trim(), el => el.id(`tasks-${row.key}`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(toggle))));
     } else line = line.child(title.flex_1());
     if (kind === "project") {
       if (project.pinned) line = line.child(icon("pin", 11).text_color(t.accent));
       if (project.machine) line = line.child(div().max_w(60).truncate().text_size(10).text_color(t.dim).child(project.machine));
       if (project.offline || project.error || project.loading) line = line.child(div().text_size(10).text_color(project.error ? "#E6B56D" : t.dim).child(project.offline ? "离线" : project.error ? "读取失败" : "读取中"));
       else {
-        if (project.counts.working) line = line.child(div().text_size(10).text_color("#A5C68D").child(`${project.counts.working} 运行`));
+        if (!attention && project.counts.working) line = line.child(div().text_size(10).text_color("#A5C68D").child(`${project.counts.working} 运行`));
+        if (!project.counts.blocked && project.counts.done && isFolded) line = line.child(div().text_size(10).text_color(t.done).child(`${project.counts.done} 已完成`));
         if (project.counts.blocked) line = line.child(div().text_size(10).text_color("#E6B56D").child(`${project.counts.blocked} 待处理`));
       }
-      line = line.child(this.button(`new-worktree-${row.key}`, "新建工作树", () => this.newWorktree(project), t, "plus", project.offline)
+      if (this.hoveredProject === row.key || selected) line = line.child(this.button(`new-worktree-${row.key}`, "新建工作树", () => this.newWorktree(project), t, "plus", project.offline)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()))
         .child(this.button(`menu-${row.key}`, "项目操作", () => this.context(row), t, "more")
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()));
     } else if (kind === "worktree") return this.worktreeActions(line, row, t);
     else if (kind === "worker") line = line.child(this.status(worker, t));
+    else if (kind === "space" && row.space.status) line = line.child(this.status(row.space, t));
     return line;
   }
 
   menuItems() {
     const { project, worktree, worker, menu, overlay } = props();
     const close = fn => () => { closeOverlay(overlay); fn(); };
+    if (menu === "tools") return [
+      { title: "快速切换　⌘P", action: close(() => run(MOD + ".switch")) },
+      { title: "返回上个会话　⌥⌘J", action: close(() => run(MOD + ".previous")) },
+      { title: "下一个待处理　⇧⌘J", action: close(() => run(MOD + ".next-pending")) },
+      { title: "收起空分支", checked: state().hideEmpty, action: close(() => save({ ...state(), hideEmpty: !state().hideEmpty })) },
+      ...Object.entries(PROJECT_SORTS).map(([sort, title]) => ({ title, checked: state().sort === sort,
+        action: close(() => save({ ...state(), sort })) })),
+      { title: "Agent 设置", action: close(() => this.showAgentSettings()) },
+      { title: "刷新工作树", action: close(() => run(MOD + ".refresh")) },
+      { title: "Herdr 原生切换器", action: close(() => run("mod.open", { name: "picker" })) },
+    ];
     if (menu === "add") return projectActions.map(a => ({ ...a, action: close(() => run(`${MOD}.${a.id}`)) }));
-    if (menu === "sort") return Object.entries(PROJECT_SORTS).map(([sort, title]) => ({
-      title, checked: state().sort === sort, action: close(() => save({ ...state(), sort })),
-    }));
-    if (menu === "worker") return [{ title: "打开 Worker", action: close(() => this.openWorker(worker)), disabled: project.offline }];
+    if (menu === "worker") return [
+      { title: "打开任务", action: close(() => this.openWorker(worker)), disabled: worker.status === "offline" },
+      { title: "重命名任务…", disabled: worker.status === "offline", action: close(() => {
+        const pane = panes().find(p => p.terminal === worker.address);
+        if (pane) run("pane.rename", { pane: pane.pane });
+        else openOverlay({ mod: MOD, kind: "dialog", width: 370, height: 144, props: { rename: worker } });
+      }) },
+    ];
     if (menu === "worktree") return [
       { title: "打开工作树", action: close(() => this.openWorktree(project, worktree)), disabled: project.offline || worktree.prunable },
       ...this.launchers.map(a => ({ title: `启动 ${a.name}`, action: close(() => this.openWorktree(project, worktree, a.run)), disabled: project.offline || worktree.prunable })),
@@ -616,61 +784,95 @@ export default class Projects extends View {
 
   render(cx) {
     const t = theme();
-    if (props()?.zedToolbar) return this.renderZedToolbar(t);
+    if (this.switcher) return this.switcher.render(t);
+    if (this.rename) return v_flex().p(16).gap(10).text_color(t.foreground).bg(t.popover)
+      .child("重命名后台任务").child(Input.new(this.rename).h(32).text_size(13))
+      .child(this.button("save-name", this.saving ? "正在保存…" : "保存", cx => this.renameTask(cx), t))
+      .when(this.message, el => el.child(div().text_size(11).text_color(t.blocked).child(this.message)));
+    if (props()?.zedToolbar) {
+      if (this.nav && findBlock(layout(), "sidebar")?.hidden) {
+        const snap = snapshot();
+        this.nav.recent = rememberFocus(this.nav.recent, snap);
+        this.syncPanel(buildTree(orderedProjects(state()), this.nav.cache, snap), snap, cx);
+      }
+      return this.renderZedToolbar(t);
+    }
     if (props()?.removeWorktree) return this.renderRemoval(t);
     if (this.agentSettings) return this.agentSettings.render(t);
     if (props()?.menu) return this.renderMenu(t);
     if (this.form) return this.renderForm(t);
     const s = state(), snap = snapshot(), tree = buildTree(orderedProjects(s), this.controller.cache, snap);
+    if (!checking()) {
+      this.nav.recent = rememberFocus(this.nav.recent, snap);
+      this.syncPanel(tree, snap, cx);
+    }
+    const pending = pendingItems(tree);
     const folded = this.foldedMap(s);
-    const rows = flattenTree(tree, folded, this.query, s.activeOnly);
+    const rows = flattenTree(tree, folded, this.query, s.activeOnly, this.expandedWorkers, s);
     const query = this.query.trim().toLowerCase();
-    const other = visibleOtherSpaces(tree.otherSpaces, this.query, s.activeOnly)
+    const other = visibleOtherSpaces(s.activeOnly ? tree.availableSpaces : tree.otherSpaces, query, s.activeOnly)
+      .filter(space => !s.attention || pending.some(item => item.space === space.id))
       .map(space => ({ kind: "space", key: `space-${space.id}`, depth: 0, space, direct: true }));
+    if (s.attention) for (const worker of tree.loose) {
+      if (!pending.includes(worker)) continue;
+      const space = snap.spaces.find(s => s.tabs.some(t => t.id === worker.tab));
+      if (query && ![space?.name, worker.name, worker.program?.name, worker.title, statusLabel(worker), LABELS[worker.status]].join(" ").toLowerCase().includes(query)) continue;
+      other.push({ kind: "worker", worker, key: worker.address, depth: 1, direct: true });
+    }
     const summary = activeSummary(tree);
     this.items = [...rows, ...other];
+    this.treeLength = rows.length;
     this.firstMatch = firstSearchHit(this.items, query);
     const active = rows.find(row => row.worker?.active) || rows.find(row => row.kind === "worktree" && row.worktree.active)
-      || other.find(row => row.space.active) || rows.find(row => row.kind === "project" && row.project.active);
-    setAgentOrder(rows.filter(r => r.kind === "worker").map(r => r.worker.address));
-    const countColor = summary.blocked ? "#E6B56D" : summary.working ? "#A5C68D" : (s.activeOnly ? t.muted : t.dim);
-    const filterTab = (id, label, on, badge, tip, select) => h_flex().id(id).h(22).px(7).gap(4).rounded(5).items_center()
+      || other.find(row => row.space?.active || row.worker?.active) || rows.find(row => row.kind === "project" && row.project.active);
+    const address = snap.focused?.shown || snap.focused?.terminal;
+    if (!checking() && address && this.lastFocus !== address && !query && active) {
+      this.lastFocus = address;
+      if (!this.inputFocused) {
+        this.selected = null;
+        this.reveal(active);
+      }
+    }
+    if (!checking()) setAgentOrder([...new Set(this.items.filter(r => r.kind === "worker").map(r => r.worker.address))]);
+    const narrow = (this.sidebarWidth ?? 310) < 300;
+    const filterTab = (id, label, on, badge, tip, select) => h_flex().id(id).h(24).px(narrow ? 4 : 6).gap(3).rounded(5).items_center()
       .text_size(11.5).cursor_pointer().tooltip(tip).accessibility_label(tip)
       .when(on, el => el.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!on, el => el.text_color(t.muted).hover(el => el.text_color(t.foreground)))
       .on_click((_e, cx) => { cx.stop_propagation(); select(); cx.notify(); })
       .child(label)
-      .when(badge > 0, el => el.child(div().text_size(10.5).text_color(countColor).child(String(badge))));
+      .when(badge > 0, el => el.child(div().text_size(10.5).text_color(id === "filter-pending" ? (summary.blocked ? t.blocked : t.done) : t.muted).child(String(badge))));
     return v_flex().id("jherdr-projects").size_full().min_h(0).bg(t.chrome).text_color(t.foreground)
       .on_size_change((size, cx) => { if (this.sidebarWidth !== size.width) { this.sidebarWidth = size.width; cx.notify(); } })
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .child(h_flex().h(39).px(10).gap(6).flex_none().items_center().justify_between()
         .child(h_flex().h(26).p(2).gap(2).rounded(6).bg(t.background).items_center().flex_none()
           .child(filterTab("filter-all", "全部", !s.activeOnly, 0, "显示全部项目", () => this.setActiveOnly(false)))
-          .child(filterTab("filter-active", "活动", s.activeOnly, summary.total, "只看有活动 Agent 的项目", () => this.setActiveOnly(true))))
-        .child(h_flex().gap(2).items_center().flex_none()
-          .child(this.button("sort-projects", "项目排序", () => openOverlay({ mod: MOD, kind: "popup", width: 178, height: 108, props: { menu: "sort" } }), t, "sort"))
-          .child(this.button("agent-settings", "Agent 设置", () => this.showAgentSettings(), t, "settings"))
-          .child(this.button("refresh-projects", this.controller.busy ? "正在刷新" : "刷新工作树", cx => cx.spawn(async () => this.controller.refresh(true)), t, "refresh", this.controller.busy))
+          .child(filterTab("filter-active", "活动", s.activeOnly && !s.attention, summary.total, "所有存活的 Agent，包含空闲会话", () => this.setActiveOnly(true)))
+          .child(filterTab("filter-pending", "需要我", s.attention, pending.length, "等待处理或尚未查看的结果 · ⇧⌘J 跳到下一项", () => this.setActiveOnly(true, true))))
+        .child(h_flex().gap(1).items_center().flex_none()
+          .child(this.button("project-tools", "导航、排序和设置", () => openOverlay({ mod: MOD, kind: "popup", width: 222, height: 332, props: { menu: "tools" } }), t, "more"))
+          .when(!narrow, el => el.child(this.button("refresh-projects", this.controller.busy ? "正在刷新" : "刷新工作树", cx => cx.spawn(async () => this.controller.refresh(true)), t, "refresh", this.controller.busy)))
           .child(this.button("add-project", "添加项目", () => this.projectMenu(this.menuBounds), t, "folder", this.adding)
             .on_mouse_down("left", e => { this.menuBounds = e.bounds; }))))
       .child(h_flex().mx(10).mb(6).h(28).px(8).gap(7).items_center().flex_none().rounded(6).bg(t.background)
         .child(icon("search", 13).text_color(t.dim))
-        .child(Input.new(this.input).flex_1().h_full().text_size(11.5).text_color(t.foreground)))
+        .child(Input.new(this.input).flex_1().h_full().text_size(11.5).text_color(t.foreground))
+        .child(this.button("quick-switch", "⌘P", () => this.quickSwitch(), t).tooltip("快速切换项目或会话")))
       .when(Boolean(this.message), el => el.child(div().px(14).pb(8).text_size(11).text_color("#E6B56D").child(this.message)))
       .child(v_flex().id("project-tree").flex_1().min_h(0).px(8).pb(8).overflow_y_scrollbar().track_scroll(this.scroll)
         .on_mouse_up("left", (_e, cx) => this.endProjectDrag(cx))
         .on_hover((inside, cx) => { if (!inside) this.endProjectDrag(cx); })
-        .children(rows.map(row => this.row(row, t, folded, active?.key, s.activeOnly)))
+        .children(rows.map(row => this.row(row, t, folded, active?.key, s)))
         .when(!this.items.length, el => el.child(v_flex().px(8).py(16).gap(10)
           .child(div().text_size(12).text_color(t.muted).child(
             this.controller.busy ? "正在读取项目…" :
-            this.query ? "没有匹配的项目或 Worker" :
-            s.activeOnly ? "当前没有活动的 Agent" : "固定一个项目，从这里继续工作"
+            this.query ? "没有匹配的项目或任务" :
+            s.attention ? "暂无待处理任务" : s.activeOnly ? "当前没有活动的 Agent" : "固定一个项目，从这里继续工作"
           ))
           .when(!this.query && !this.controller.busy && s.activeOnly, el => el.child(this.button("show-all-projects", "查看全部项目", () => this.setActiveOnly(false), t)))
           .when(!this.query && !this.controller.busy && !s.activeOnly, el => el.child(this.button("add-first-project", "添加项目", () => this.projectMenu(), t)))))
         .when(other.length > 0, el => el.child(div().pt(18).pb(7).px(8).text_size(10.5).text_color(t.dim).child("其他工作空间")))
-        .children(other.map(row => this.row(row, t, folded, active?.key, s.activeOnly))));
+        .children(other.map(row => this.row(row, t, folded, active?.key, s))));
   }
 }

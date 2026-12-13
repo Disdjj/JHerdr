@@ -47,15 +47,23 @@ test("隔离安装：原布局不变，重装备份，卸载保留个人状态",
   await command();
   assert.equal(await readFile(join(dir, "layouts/main.json"), "utf8"), original);
   assert.deepEqual(JSON.parse(await readFile(keysPath, "utf8")), {
-    ...keys, "layout:jherdr": { "alt-x": "test.other", "cmd-o": "jherdr-projects.open-zed" },
+    ...keys, "layout:jherdr": { "alt-x": "test.other", "cmd-o": "jherdr-projects.open-zed",
+      "cmd-p": "jherdr-projects.switch", "cmd-shift-j": "jherdr-projects.next-pending", "cmd-alt-j": "jherdr-projects.previous" },
   });
   await command("--uninstall");
   assert.deepEqual(JSON.parse(await readFile(keysPath, "utf8")), keys);
   await assert.rejects(access(join(dir, "layouts/jherdr.json")));
   assert.equal(await readFile(join(dir, "shared.json"), "utf8"), '{"personal":"keep"}');
   keys["layout:jherdr"]["cmd-o"] = "test.custom";
+  keys["layout:jherdr"]["cmd-p"] = "test.personal";
+  keys.global["cmd-alt-j"] = "test.globalBack";
   await writeFile(keysPath, JSON.stringify(keys));
   await command();
+  const modified = JSON.parse(await readFile(keysPath, "utf8"));
+  assert.equal(modified["layout:jherdr"]["cmd-p"], "test.personal");
+  assert.equal(modified["layout:jherdr"]["cmd-alt-j"], undefined);
+  modified["layout:jherdr"]["cmd-shift-j"] = keys["layout:jherdr"]["cmd-shift-j"] = "test.other";
+  await writeFile(keysPath, JSON.stringify(modified));
   await command("--uninstall");
   assert.deepEqual(JSON.parse(await readFile(keysPath, "utf8")), keys);
 });
