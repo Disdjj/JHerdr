@@ -615,9 +615,11 @@ export default class Projects extends View {
         .child(div().text_size(10).text_color(t.dim).truncate().child(project.qualifier))).h(40);
     } else if (row.taskCount) {
       const summary = `${row.taskCount} 个子任务${row.workingCount ? ` · ${row.workingCount} 个运行中` : ""}`;
-      const disclosure = div().text_size(10.5).text_color(t.dim).truncate().tooltip(summary).child(summary);
-      line = line.h(40).child(v_flex().flex_1().min_w(0).child(title).child(disclosure
-        .when(!this.query.trim(), el => el.id(`tasks-${row.key}`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(toggle))));
+      const count = h_flex().h(24).px(4).flex_none().items_center().text_size(11).text_color(t.dim)
+        .tooltip(summary).accessibility_label(summary).child(String(row.taskCount))
+        .when(!this.query.trim(), el => el.id(`tasks-${row.key}`).hover(s => s.text_color(t.foreground))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(toggle));
+      line = line.child(h_flex().flex_1().min_w(0).items_center().gap(2).child(title).child(count));
     } else line = line.child(title.flex_1());
     if (kind === "project") {
       if (project.pinned) line = line.child(icon("pin", 11).text_color(t.accent));
